@@ -2,6 +2,7 @@
 #define CONFIG_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -27,11 +28,23 @@ struct FieldSpec {
     uint32_t decimals;
 };
 
+struct OrderRejectSpec {
+    std::string reason_field;
+};
+
+struct FieldValueSpec {
+    std::string field;
+    uint8_t value;
+};
+
 struct MsgSpec {
     char msg_type;
     std::string name;
     uint32_t total_length;
     std::vector<FieldSpec> fields;
+    std::optional<OrderRejectSpec> order_reject;
+    std::optional<FieldValueSpec> order_ack;
+    std::optional<FieldValueSpec> trading_day_start;
 
     MsgSpec() : msg_type(0), total_length(0) {}
 };

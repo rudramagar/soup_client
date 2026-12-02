@@ -348,7 +348,7 @@ SessionExit run_session(TcpSocket& sock,
         if (caller_stop)   return SESSION_OK;
         if (have_terminal) return terminal;
 
-        std::fflush(stdout);
+        if (opts.flush_after_receive) std::fflush(stdout);
         (void)recv_buf;
     }
 }

@@ -2,6 +2,7 @@
   "outbound": {
     "S": {
       "name": "SystemEvent",
+      "trading_day_start": { "field": "SystemEvent", "value": "S" },
       "fields": [
         { "name": "MessageType", "type": "char", "size": 1 },
         { "name": "Timestamp", "type": "uint64", "size": 8 },
@@ -55,6 +56,7 @@
 
     "C": {
       "name": "OrderCanceled",
+      "order_ack": { "field": "OrderCanceledReason", "value": "U" },
       "fields": [
         { "name": "MessageType", "type": "char", "size": 1 },
         { "name": "Timestamp", "type": "uint64", "size": 8 },
@@ -93,6 +95,9 @@
 
     "J": {
       "name": "OrderRejected",
+      "order_reject": {
+        "reason_field": "OrderRejectedReason"
+      },
       "fields": [
         { "name": "MessageType", "type": "char", "size": 1 },
         { "name": "Timestamp", "type": "uint64", "size": 8 },

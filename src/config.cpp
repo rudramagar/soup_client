@@ -45,6 +45,15 @@ static FieldType parse_field_type(const std::string& s) {
     return FIELD_STRING;
 }
 
+static std::optional<FieldValueSpec> parse_field_value(const json& obj, const char* key) {
+    const auto match = obj.find(key);
+    if (match == obj.end()) return std::nullopt;
+
+    const std::string value = match->value("value", "");
+    if (value.size() != 1) return std::nullopt;
+    return FieldValueSpec{match->value("field", ""), static_cast<uint8_t>(value.front())};
+}
+
 static MsgSpec parse_msg_spec(char msg_type, const json& obj) {
     MsgSpec msg;
     msg.msg_type = msg_type;
@@ -64,6 +73,19 @@ static MsgSpec parse_msg_spec(char msg_type, const json& obj) {
         msg.fields.push_back(field_spec);
     }
     msg.total_length = offset;
+
+    const auto reject = obj.find("order_reject");
+    if (reject != obj.end()) {
+        msg.order_reject.emplace();
+        msg.order_reject->reason_field = reject->value("reason_field", "");
+    } else if (msg.name == "OrderRejected") {
+        // Support existing OUCH specs without reject-reporting metadata.
+        msg.order_reject.emplace();
+        msg.order_reject->reason_field = "OrderRejectedReason";
+    }
+
+    msg.order_ack = parse_field_value(obj, "order_ack");
+    msg.trading_day_start = parse_field_value(obj, "trading_day_start");
     return msg;
 }
 

@@ -6,9 +6,11 @@
 #include "soup_session.h"
 #include "scenario.h"
 #include "token_store.h"
+#include "ouch_stats.h"
 
 #include <cstdio>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <ctime>
 #include <vector>
@@ -18,6 +20,7 @@ int run_ouch(const AppArgs& args) {
     const AppConfig& cfg = config();
     const ProtocolConfig& proto = cfg.protocol;
     const SessionConfig& sess = cfg.session;
+    const bool stats_mode = args.listen_mode && args.rate > 0 && !args.verbose && !args.sync_token;
 
     // Load scenario file
     // Skip on the sync_token mode
@@ -80,6 +83,7 @@ int run_ouch(const AppArgs& args) {
     opts.server_timeout_sec     = 0;        // OUCH: no server timeout, idle-exit instead
     opts.verbose                = args.verbose;
     opts.ouch_arrows            = true;
+    opts.flush_after_receive    = !stats_mode;
 
     static const int IDLE_TIMEOUT_SEC = 1;
     time_t last_data_time = std::time(0);
@@ -98,9 +102,17 @@ int run_ouch(const AppArgs& args) {
         if (!next_tokens(sess.username, TOKEN_CHUNK, base)) return 1;
     }
 
+    std::optional<OuchStats> stats;
+    if (stats_mode) stats.emplace(cfg, current_seq);
+
     SessionExit rc = run_session(sock, opts,
         // on_sequenced — one OUCH server reply arrived
         [&](const uint8_t* payload, uint16_t payload_len, uint16_t pkt_len) {
+            if (stats) {
+                stats->on_reply(payload, payload_len);
+                return true;
+            }
+
             if (args.sync_token) {
                 if (payload_len >= 13) {
                     uint32_t tok = read_u32_be(payload + 9);
@@ -126,6 +138,7 @@ int run_ouch(const AppArgs& args) {
         // on_idle - rate mode sends paced messages;
         // otherwise idle-exit logic
         [&](time_t now) {
+            if (stats) stats->report_due();
             if (args.rate > 0) {
                 // How many messages should we have sent by elapsed time?
                 long elapsed_sec = (long)(now - start_time);
@@ -146,11 +159,15 @@ int run_ouch(const AppArgs& args) {
                     const std::vector<uint8_t>& bytes = messages[scn_idx].bytes;
                     if (!sock.send_bytes(bytes.data(), (int)bytes.size())) return false;
 
-                    uint16_t pkt_len = (uint16_t)((bytes[0] << 8) | bytes[1]);
-                    char prefix[64];
-                    std::snprintf(prefix, sizeof(prefix), ">> (%u,'U'", (unsigned)pkt_len);
-                    decode_ouch_message(&bytes[3], (uint16_t)(bytes.size() - 3),
-                                        cfg, std::string(prefix), args.verbose, true);
+                    if (stats) {
+                        stats->on_sent(bytes[3]);
+                    } else {
+                        uint16_t pkt_len = (uint16_t)((bytes[0] << 8) | bytes[1]);
+                        char prefix[64];
+                        std::snprintf(prefix, sizeof(prefix), ">> (%u,'U'", (unsigned)pkt_len);
+                        decode_ouch_message(&bytes[3], (uint16_t)(bytes.size() - 3),
+                                            cfg, std::string(prefix), args.verbose, true);
+                    }
 
                     sent++;
                     scn_idx++;
@@ -163,6 +180,8 @@ int run_ouch(const AppArgs& args) {
             if (args.listen_mode) return true;
             return (now - last_data_time) < IDLE_TIMEOUT_SEC;
         });
+
+    if (stats) stats->finish();
 
     if (args.sync_token) {
         if (max_token > 0) {

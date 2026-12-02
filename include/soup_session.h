@@ -56,6 +56,7 @@ struct SessionLoopOptions {
     int  server_timeout_sec     = 0;     // 0 = never timeout
     bool ouch_arrows            = false; // true: << for received, false: >>
     bool verbose                = false; // print Heartbeat/Debug packets
+    bool flush_after_receive    = true;
 };
 
 // How run_session ended.
