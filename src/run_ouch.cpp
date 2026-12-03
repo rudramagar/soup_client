@@ -8,6 +8,9 @@
 #include "token_store.h"
 #include "ouch_stats.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdint>
 #include <optional>
@@ -21,6 +24,7 @@ int run_ouch(const AppArgs& args) {
     const ProtocolConfig& proto = cfg.protocol;
     const SessionConfig& sess = cfg.session;
     const bool stats_mode = args.listen_mode && args.rate > 0 && !args.verbose && !args.sync_token;
+    const uint64_t send_limit = args.rate > 0 ? args.max_messages : 0;
 
     // Load scenario file
     // Skip on the sync_token mode
@@ -94,6 +98,10 @@ int run_ouch(const AppArgs& args) {
     uint32_t scn_idx    = 0;
     time_t   start_time = std::time(0);
     uint64_t sent       = 0;
+    bool send_failed    = false;
+    using Clock = std::chrono::steady_clock;
+    constexpr auto REPLY_DRAIN_TIME = std::chrono::seconds(2);
+    std::optional<Clock::time_point> drain_until;
 
     // Sync token
     uint32_t max_token = 0;
@@ -139,15 +147,22 @@ int run_ouch(const AppArgs& args) {
         // otherwise idle-exit logic
         [&](time_t now) {
             if (stats) stats->report_due();
+            if (drain_until) return Clock::now() < *drain_until;
+
             if (args.rate > 0) {
                 // How many messages should we have sent by elapsed time?
-                long elapsed_sec = (long)(now - start_time);
-                uint64_t target = (uint64_t)elapsed_sec * args.rate;
+                if (now <= start_time) return true;
+                const auto elapsed_sec = static_cast<uint64_t>(now - start_time);
+                uint64_t target = elapsed_sec * args.rate;
+                if (send_limit != 0) target = std::min(target, send_limit);
 
                 while (sent < target) {
                     // Top up tokens if running low
                     if (chunk_used + token_count > TOKEN_CHUNK) {
-                        if (!next_tokens(sess.username, TOKEN_CHUNK, base)) return false;
+                        if (!next_tokens(sess.username, TOKEN_CHUNK, base)) {
+                            send_failed = true;
+                            return false;
+                        }
                         chunk_used = 0;
                     }
                     // Assign fresh tokens at start of each scenario iteration
@@ -157,7 +172,11 @@ int run_ouch(const AppArgs& args) {
                     }
 
                     const std::vector<uint8_t>& bytes = messages[scn_idx].bytes;
-                    if (!sock.send_bytes(bytes.data(), (int)bytes.size())) return false;
+                    if (!sock.send_bytes(bytes.data(), (int)bytes.size())) {
+                        std::fprintf(stderr, "Failed to send OUCH message after %" PRIu64 " successful sends\n", sent);
+                        send_failed = true;
+                        return false;
+                    }
 
                     if (stats) {
                         stats->on_sent(bytes[3]);
@@ -172,6 +191,10 @@ int run_ouch(const AppArgs& args) {
                     sent++;
                     scn_idx++;
                     if (scn_idx >= messages.size()) scn_idx = 0;
+                }
+
+                if (send_limit != 0 && sent == send_limit) {
+                    drain_until = Clock::now() + REPLY_DRAIN_TIME;
                 }
                 return true;
             }
@@ -194,20 +217,30 @@ int run_ouch(const AppArgs& args) {
         return 0;
     }
 
-    // Caller-driven exit (idle): send logout cleanly
-    if (rc == SESSION_OK) {
-        send_logout(sock);
-        sock.close();
-        return 0;
-    }
-
     if (rc == SESSION_END_OF_SESSION) {
         std::printf("<< (1,'Z')\n");
-        sock.close();
-        return 0;
     }
 
-    // SESSION_SOCKET_ERROR or SESSION_SERVER_TIMEOUT
+    if (send_limit != 0 && sent < send_limit) {
+        std::fprintf(stderr, "OUCH stopped after %" PRIu64 " of %" PRIu64 " requested sends\n",
+                     sent, send_limit);
+        return 1;
+    }
+    if (send_failed) return 1;
+
+    if (rc == SESSION_OK) {
+        if (!send_logout(sock) && send_limit != 0) {
+            std::fprintf(stderr, "Failed to log out of OUCH after %" PRIu64 " sends\n", sent);
+            return 1;
+        }
+    } else if (rc != SESSION_END_OF_SESSION) {
+        if (send_limit != 0) {
+            std::fprintf(stderr, "OUCH connection failed while waiting for replies after %" PRIu64 " sends\n", sent);
+        }
+        return 1;
+    }
+
+    if (send_limit != 0) std::printf("Sent %" PRIu64 " OUCH messages.\n", sent);
     sock.close();
-    return 1;
+    return 0;
 }

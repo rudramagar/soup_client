@@ -1,24 +1,38 @@
 #include "application.h"
 #include "config.h"
+#include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <unistd.h>
 #include <getopt.h>
+
+static bool parse_unsigned_count(const char* text, const char* end, uint64_t& result) {
+    const char* start = text + std::strspn(text, " \t\n\r\f\v");
+    if (*start == '-') return false;
+
+    char* parsed_end = nullptr;
+    errno = 0;
+    const auto value = std::strtoull(text, &parsed_end, 10);
+    if (parsed_end == text || parsed_end != end || errno == ERANGE) return false;
+    result = value;
+    return true;
+}
 
 static void usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --mode <protocol> -u <session_key> [options]\n\n"
         "Options:\n"
         "  -s <seq>            start from sequence number\n"
-        "  -n <count>          stop after N messages\n"
+        "  -n <count>          stop after N messages (counts sends in rate-mode OUCH)\n"
         "  -v                  verbose mode\n"
         "  --type <X>          filter by message type (repeatable)\n"
         "  --security <code>   filter by SecurityId/OrderbookId (repeatable)\n"
         "  --ordernum <num>    filter by OrderNumber (repeatable)\n"
         "  --scenario <path>   ouch scenario file\n"
         "  --listen            keep session open\n"
-        "  --rate <n>          continuous send N msg/sec\n"              
+        "  --rate <n>          continuous send N msg/sec (k means thousands)\n"
         "  --sync-token        sync expected OrderToken number\n"
         "  -h                  show help\n",
         prog);
@@ -112,14 +126,18 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
-            char* end = 0;
-            unsigned long v = std::strtoul(optarg, &end, 10);
-            if (end == optarg || *end != '\0' || v == 0) {
+            const char* end = optarg + std::strlen(optarg);
+            const bool thousands = end != optarg && (end[-1] == 'k' || end[-1] == 'K');
+            const uint32_t multiplier = thousands ? 1000 : 1;
+            const char* number_end = thousands ? end - 1 : end;
+            uint64_t value = 0;
+            if (!parse_unsigned_count(optarg, number_end, value) || value == 0 ||
+                value > std::numeric_limits<uint32_t>::max() / multiplier) {
                 std::fprintf(stderr, "Invalid --rate: %s\n", optarg);
                 usage(argv[0]);
                 return 1;
             }
-            args.rate = (uint32_t)v;
+            args.rate = static_cast<uint32_t>(value * multiplier);
             break;
         }
 
@@ -145,14 +163,12 @@ int main(int argc, char** argv) {
         }
 
         case 'n': {
-            char* end = 0;
-            unsigned long long v = std::strtoull(optarg, &end, 10);
-            if (end == optarg || *end != '\0') {
+            const char* end = optarg + std::strlen(optarg);
+            if (!parse_unsigned_count(optarg, end, args.max_messages)) {
                 std::fprintf(stderr, "Invalid -n: %s\n", optarg);
                 usage(argv[0]);
                 return 1;
             }
-            args.max_messages = (uint64_t)v;
             break;
         }
 
