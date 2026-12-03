@@ -27,6 +27,12 @@ static constexpr std::array<StatsColumn, 10> STATS_COLUMNS{{
     {"trade", 8},
 }};
 
+static constexpr std::size_t stats_table_width() {
+    std::size_t width = 1;
+    for (const auto& column : STATS_COLUMNS) width += column.width + 3;
+    return width;
+}
+
 static void print_cell(const StatsColumn& column, const char* value) {
     const int width = column.left_aligned ? -column.width : column.width;
     std::printf("%*s", width, value);
@@ -70,8 +76,7 @@ static const FieldSpec* find_byte_field(const MsgSpec& message, const std::strin
     return field != message.fields.end() ? &*field : nullptr;
 }
 
-OuchStats::OuchStats(const AppConfig& cfg, uint64_t last_sequence)
-    : last_sequence_(last_sequence) {
+OuchStats::OuchStats(const AppConfig& cfg) {
     for (const auto& [type, message] : cfg.inbound_specs) {
         auto& order = order_types_[static_cast<unsigned char>(type)];
         if (message.name == "EnterOrder") order = New;
@@ -108,7 +113,11 @@ OuchStats::OuchStats(const AppConfig& cfg, uint64_t last_sequence)
             }
         }
     }
+}
 
+void OuchStats::start_rows(uint64_t last_sequence) {
+    show_rows_ = true;
+    last_sequence_ = last_sequence;
     reason_keys_.reserve(seen_reasons_.size());
     print_header();
     std::fflush(stdout);
@@ -119,7 +128,7 @@ OuchStats::OuchStats(const AppConfig& cfg, uint64_t last_sequence)
 
 void OuchStats::on_sent(uint8_t message_type) {
     report_due();
-    ++sent_by_type_[order_types_[message_type]];
+    ++counts_.sent_by_type[order_types_[message_type]];
 }
 
 void OuchStats::on_reply(const uint8_t* payload, uint16_t length) {
@@ -131,12 +140,12 @@ void OuchStats::on_reply(const uint8_t* payload, uint16_t length) {
     const auto& reply = reply_messages_[payload[0]];
     if (reply.type == ReplyType::None || length < reply.length) return;
     if (reply.type == ReplyType::Ack) {
-        if (!reply.field || payload[reply.field->offset] == reply.field_value) ++acknowledged_;
+        if (!reply.field || payload[reply.field->offset] == reply.field_value) ++counts_.acknowledged;
         return;
     }
     if (reply.type == ReplyType::Trade) {
         const uint64_t match = read_u64_be(payload + reply.field->offset);
-        if (seen_matches_.insert(match).second) ++trades_;
+        if (seen_matches_.insert(match).second) ++counts_.trades;
         return;
     }
     if (reply.type == ReplyType::TradingDayStart) {
@@ -144,7 +153,9 @@ void OuchStats::on_reply(const uint8_t* payload, uint16_t length) {
         return;
     }
 
-    ++rejected_;
+    ++counts_.rejected;
+    if (!show_rows_) return;
+
     std::size_t key = UNAVAILABLE_REASON;
     if (reply.field) {
         const auto code = payload[reply.field->offset];
@@ -163,7 +174,7 @@ void OuchStats::on_reply(const uint8_t* payload, uint16_t length) {
 }
 
 void OuchStats::report_due() {
-    report_due(Clock::now());
+    if (show_rows_) report_due(Clock::now());
 }
 
 void OuchStats::report_due(Clock::time_point now) {
@@ -174,13 +185,15 @@ void OuchStats::report_due(Clock::time_point now) {
 }
 
 void OuchStats::finish() {
+    if (!show_rows_) return;
+
     const auto now = Clock::now();
     report_due(now);
-    if (total_sent() || sequence_advanced_) print_row(now);
+    if (counts_.sent_by_type != reported_.sent_by_type || sequence_advanced_) print_row(now);
 }
 
-uint64_t OuchStats::total_sent() const {
-    return std::accumulate(sent_by_type_.begin(), sent_by_type_.end(), uint64_t{0});
+uint64_t OuchStats::total_sent(const Counts& counts) {
+    return std::accumulate(counts.sent_by_type.begin(), counts.sent_by_type.end(), uint64_t{0});
 }
 
 std::string OuchStats::reason_code(std::size_t key) {
@@ -210,14 +223,14 @@ void OuchStats::print_row(Clock::time_point end) {
     const std::array<std::string, STATS_COLUMNS.size()> values{{
         format_jst(wall_start_ + wall_elapsed),
         std::to_string(last_sequence_),
-        std::to_string(total_sent()),
-        std::to_string(acknowledged_),
-        std::to_string(rejected_),
+        std::to_string(total_sent(counts_) - total_sent(reported_)),
+        std::to_string(counts_.acknowledged - reported_.acknowledged),
+        std::to_string(counts_.rejected - reported_.rejected),
         reasons,
-        std::to_string(sent_by_type_[New]),
-        std::to_string(sent_by_type_[Amend]),
-        std::to_string(sent_by_type_[Cancel]),
-        std::to_string(trades_),
+        std::to_string(counts_.sent_by_type[New] - reported_.sent_by_type[New]),
+        std::to_string(counts_.sent_by_type[Amend] - reported_.sent_by_type[Amend]),
+        std::to_string(counts_.sent_by_type[Cancel] - reported_.sent_by_type[Cancel]),
+        std::to_string(counts_.trades - reported_.trades),
     }};
     for (std::size_t i = 0; i < values.size(); ++i) {
         std::fputs(i == 0 ? "  " : "   ", stdout);
@@ -227,11 +240,70 @@ void OuchStats::print_row(Clock::time_point end) {
     std::fflush(stdout);
 
     ++rows_since_header_;
-    sent_by_type_.fill(0);
-    acknowledged_ = 0;
-    rejected_ = 0;
-    trades_ = 0;
+    reported_ = counts_;
     sequence_advanced_ = false;
     seen_reasons_.reset();
     reason_keys_.clear();
+}
+
+static std::string centered_text(const std::string& text, std::size_t width) {
+    const auto padding = std::max(width, text.size()) - text.size();
+    return std::string(padding / 2, ' ') + text + std::string(padding - padding / 2, ' ');
+}
+
+static std::string format_matrix_count(uint64_t count, std::size_t width) {
+    auto text = std::to_string(count);
+    if (text.size() + (text.size() - 1) / 3 <= width) {
+        for (auto position = text.size(); position > 3;) {
+            position -= 3;
+            text.insert(position, 1, ',');
+        }
+    }
+    return centered_text(text, width);
+}
+
+void OuchStats::print_matrix() const {
+    constexpr std::array<const char*, 6> labels{{"new", "replace", "cancel", "ack", "reject", "trade"}};
+    constexpr std::size_t request_columns = 3;
+    constexpr std::size_t usable_width = stats_table_width() - labels.size() - 1;
+    std::array<std::size_t, labels.size()> widths{};
+    for (std::size_t i = 0; i < widths.size(); ++i) {
+        widths[i] = (usable_width + i) / widths.size();
+    }
+    const auto request_width = std::accumulate(widths.begin(), widths.begin() + request_columns,
+                                               request_columns - 1);
+    const std::array<uint64_t, labels.size()> values{{
+        counts_.sent_by_type[New], counts_.sent_by_type[Amend], counts_.sent_by_type[Cancel],
+        counts_.acknowledged, counts_.rejected, counts_.trades,
+    }};
+
+    std::string title = "+" + std::string(stats_table_width() - 2, '-') + "+";
+    constexpr char title_label[] = " MATRIX ";
+    constexpr std::size_t title_width = sizeof(title_label) - 1;
+    title.replace((title.size() - title_width) / 2, title_width, title_label);
+
+    std::string groups = "|" + centered_text("request", request_width) + "|";
+    std::string divider = "+";
+    std::string headings = "|";
+    std::string border = "+";
+    std::string row = "|";
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        const auto width = widths[i];
+        const std::string dashes(width, '-');
+        border += dashes + '+';
+        row += format_matrix_count(values[i], width) + '|';
+        if (i < request_columns) {
+            divider += dashes + '+';
+            headings += centered_text(labels[i], width) + '|';
+        } else {
+            const std::string space(width, ' ');
+            groups += space + '|';
+            divider += centered_text(labels[i], width) + '|';
+            headings += space + '|';
+        }
+    }
+
+    std::printf("\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", title.c_str(), groups.c_str(),
+                divider.c_str(), headings.c_str(), border.c_str(), row.c_str(), border.c_str());
+    std::fflush(stdout);
 }
